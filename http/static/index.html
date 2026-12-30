@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <title>File Transfer</title>
+
+        <meta charset="utf-8"/>
+        <meta name="viewport" content="width=device-width, initial-scale=1"/>
+
+        <style>
+            :root { color-scheme: light dark; }
+            body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+            label { display: block; margin-top: 1rem; font-weight: 600; }
+            input, select { font: inherit; box-sizing: border-box; width: 100%; padding: .4rem; margin-top: .25rem; }
+            button { font: inherit; padding: .5rem 1.5rem; margin: 1rem .5rem 0 0; }
+            code, pre { font-family: ui-monospace, Consolas, monospace; }
+            code { overflow-wrap: anywhere; }
+            pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; border: 1px solid #8886; border-radius: .4rem; }
+        </style>
+    </head>
+    <body>
+        <h1>File Transfer</h1>
+
+        <h2>Send files</h2>
+        <form id="send-form">
+            <label>Files <input type="file" id="files" multiple/></label>
+            <label>or a whole folder <input type="file" id="folder" webkitdirectory/></label>
+            <label>Receiver address <input type="text" id="host" placeholder="192.168.1.20" required/></label>
+            <label>This server works as
+                <select id="role">
+                    <option value="server">Server: waits for the receiver to connect</option>
+                    <option value="client">Client: connects to the receiver</option>
+                </select>
+            </label>
+            <p><span id="hint-text"></span><br/><code id="hint-command"></code></p>
+            <button type="submit" id="send">Send</button>
+            <button type="button" id="cancel" disabled>Cancel</button>
+        </form>
+        <pre id="status" hidden></pre>
+
+        <h2>Get fitr</h2>
+        <p>Both need Python 3.10 or newer.</p>
+        <p><a href="/get/dist/fitr.cmd" download>Download fitr for Windows</a></p>
+        <p><a href="/get/dist/fitr" download>Download fitr for Linux and macOS</a></p>
+
+        <script>
+            const element = id => document.getElementById(id);
+            const headers = {"X-Fitr": "1"};
+            let upload = null;  // The request that is uploading to this server, if any
+
+            function show(text) {
+                element("status").hidden = false;
+                element("status").textContent = text;
+            }
+
+            function setBusy(busy) {
+                element("send").disabled = busy;
+                element("cancel").disabled = !busy;
+            }
+
+            // The command that has to run on the other machine
+            function updateHint() {
+                const local = ["localhost", "127.0.0.1"].includes(location.hostname);
+                const server = local ? "<this-computer's-IP>" : location.hostname;
+                const waits = element("role").value === "server";
+
+                element("hint-text").textContent = waits
+                    ? "After pressing Send, run on the receiver:"
+                    : "Before pressing Send, run on the receiver:";
+                element("hint-command").textContent = waits
+                    ? `fitr receive <folder> ${server}`
+                    : `fitr receive <folder> ${server} --role server`;
+            }
+
+            async function poll() {
+                let status;
+
+                try {
+                    status = await (await fetch("/send/status")).json();
+                } catch {
+                    show("Lost contact with the server.");
+                    setBusy(false);
+                    return;
+                }
+
+                setBusy(status.state === "running");
+
+                if (status.state !== "idle")
+                    show(`${status.state.toUpperCase()}\n${status.log}`);
+
+                if (status.state === "running")
+                    setTimeout(poll, 1000);
+            }
+
+            element("send-form").addEventListener("submit", event => {
+                event.preventDefault();
+
+                const data = new FormData();
+                data.append("role", element("role").value);
+                data.append("host", element("host").value);
+
+                for (const input of [element("files"), element("folder")])
+                    for (const file of input.files)
+                        data.append("files", file, file.webkitRelativePath || file.name);
+
+                if (!data.has("files")) {
+                    show("Choose files or a folder first.");
+                    return;
+                }
+
+                upload = new XMLHttpRequest();
+                upload.open("POST", "/send");
+                upload.setRequestHeader("X-Fitr", "1");
+                upload.upload.onprogress = e => {
+                    if (e.lengthComputable)
+                        show(`Uploading to the server: ${Math.floor(e.loaded * 100 / e.total)}%`);
+                };
+                upload.onload = () => {
+                    const request = upload;
+                    upload = null;
+
+                    if (request.status === 200) {
+                        poll();
+                        return;
+                    }
+
+                    let message = `The server refused the upload (error ${request.status}).`;
+                    try { message = JSON.parse(request.responseText).error; } catch {}
+                    show(message);
+                    setBusy(false);
+                };
+                upload.onerror = () => { upload = null; show("Could not reach the server."); setBusy(false); };
+                upload.onabort = () => { upload = null; show("Upload cancelled."); setBusy(false); };
+
+                setBusy(true);
+                upload.send(data);
+            });
+
+            element("cancel").addEventListener("click", async () => {
+                if (upload)
+                    upload.abort();
+                else
+                    await fetch("/send/cancel", {method: "POST", headers});
+            });
+
+            element("role").addEventListener("change", updateHint);
+            updateHint();
+            poll();  // Show a transfer that is already running
+        </script>
+    </body>
+</html>
