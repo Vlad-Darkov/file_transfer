@@ -1,6 +1,3 @@
-# Keeps a built fitr up to date with the copy offered by the download server (http/main.py).
-# The server writes the address it was reached at into each download, as the zip comment.
-
 import argparse
 import io
 import os
@@ -93,7 +90,7 @@ def auto_update(argv: list[str], quiet: bool) -> int | None:
     except PermissionError:
         if not quiet: print(f"fitr can't update itself: no permission to write {path}")
         return None
-    except UPDATE_ERRORS:  # Usually the server just isn't running
+    except UPDATE_ERRORS:
         return None
 
     if not quiet: print("fitr was updated.", flush=True)
