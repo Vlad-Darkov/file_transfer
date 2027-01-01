@@ -1,7 +1,7 @@
 
 # Receives the target file or folder from the sender
-APP_VERSION = "4.0.0"  # Version of this program
-PROTOCOL_VERSION = "4.0.0"  # Version of the transfer format, the same on both sides
+APP_VERSION = "5.0.0"  # Version of this program
+PROTOCOL_VERSION = "5.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -41,27 +41,34 @@ WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"
 #
 # File:
 # {file data}
+# {32 bytes SHA-256 of the file data}
 #
 # Folder:
 # d + {10 bytes relative path length} + {relative directory path}
 # f + {10 bytes filename length} + {filename}
-#   + {20 bytes file size} + {file data}
+#   + {20 bytes file size} + {file data} + {32 bytes SHA-256 of the file data}
 # !
 # d = directory, f = file, ! = end of directory
 #
 # Reply of the receiver, once everything is saved:
-# {10 bytes HOST_SAVED}{10 bytes number of skipped items}
+# {10 bytes HOST_SAVED}{10 bytes number of skipped items}{32 bytes SHA-256 of the SHA-256s of all received files}
 
 import argparse
 import defaults
+import hashlib
 import io
+import re
 import secrets
 import shutil
 import socket
 import sys
 import os
 import time
+from network import prepare, recv_some, send_all, wait_for
 from progress import end_progress, show_progress
+
+# The temporary files of receive_file()
+PART_FILE = re.compile(r"\.fitr-[0-9a-f]{16}\.part")
 
 
 def format_bytes(bytes_size: int, precision: int = 3) -> str:
@@ -80,7 +87,7 @@ def recv_exact(sock: socket.socket, length: int) -> bytes:
     data = bytearray()
 
     while len(data) < length:
-        chunk = sock.recv(min(CHUNK_SIZE, length - len(data)))
+        chunk = recv_some(sock, min(CHUNK_SIZE, length - len(data)))
 
         if not chunk:
             raise ConnectionError(f"Connection closed while receiving data ({len(data)}/{length} bytes received).")
@@ -193,11 +200,65 @@ def choose_path(path: str, chosen: dict[str, str | None], log: bool, invalid_nam
     return "/".join(saved)
 
 
-def discard(sock: socket.socket, size: int):
+def check_file(sock: socket.socket, file_hash, checksum, name: str):
+    """Compare the SHA-256 of the received data with the sender's, which follows the data.
+
+    checksum is the SHA-256 of the whole transfer, made of those of its files.
+    """
+
+    if recv_exact(sock, file_hash.digest_size) != file_hash.digest():
+        raise ValueError(f"Checksum mismatch for {name!r}: the data arrived damaged.")
+
+    checksum.update(file_hash.digest())
+
+
+def discard(sock: socket.socket, size: int, checksum):
     """Receive the data of a skipped file without saving it."""
 
+    file_hash = hashlib.sha256()
+
     while size > 0:
-        size -= len(recv_exact(sock, min(CHUNK_SIZE, size)))
+        chunk = recv_exact(sock, min(CHUNK_SIZE, size))
+        file_hash.update(chunk)
+        size -= len(chunk)
+
+    check_file(sock, file_hash, checksum, "a skipped file")
+
+
+def lock(file):
+    """Mark a temporary file as being written. Windows needs no mark: it can't remove an open file."""
+
+    if os.name != "nt":
+        import fcntl
+
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Fails if it is locked already
+
+
+def remove_leftovers(folder: str, log: bool):
+    """Remove the temporary files that a killed receiver left in a folder.
+
+    The ones that another receiver is writing right now are locked, and stay.
+    """
+
+    for name in os.listdir(folder):
+        if not PART_FILE.fullmatch(name):
+            continue
+
+        path = os.path.join(folder, name)
+
+        try:
+            if os.name == "nt":
+                os.remove(path)
+            else:
+                with open(path, "rb") as f:
+                    lock(f)
+                    os.remove(path)
+        except OSError:
+            continue
+
+        if log:
+            end_progress()
+            print(f"Removed a leftover temporary file: {path!r}")
 
 
 def receive_file(
@@ -206,12 +267,13 @@ def receive_file(
     size: int,
     log: bool,
     name: str,
+    checksum,
     progress: dict | None = None
 ):
     """Receive a file to disk in chunks.
 
     The data goes into a temporary file, which replaces path only when all of it has
-    arrived. A failed transfer therefore leaves an existing file as it was.
+    arrived and has the right checksum. A failed transfer therefore leaves an existing file as it was.
     """
 
     if os.path.islink(path):
@@ -219,6 +281,7 @@ def receive_file(
 
     temp_path = os.path.join(os.path.dirname(path), f".fitr-{secrets.token_hex(8)}.part")
     received = 0
+    file_hash = hashlib.sha256()  # Filled chunk by chunk, so the file is never in memory as a whole
 
     def show():
         if not log:
@@ -241,15 +304,23 @@ def receive_file(
 
     try:
         with open(temp_path, "xb") as f:
+            try:
+                lock(f)
+            except OSError:
+                pass  # A file system without locks: remove_leftovers() can't lock it either
+
             while received < size:
                 chunk = recv_exact(sock, min(CHUNK_SIZE, size - received))
                 f.write(chunk)
+                file_hash.update(chunk)
                 received += len(chunk)
 
                 if progress is not None:
                     progress["received"] += len(chunk)
 
                 show()
+
+            check_file(sock, file_hash, checksum, name)
 
         # Keep the permissions of the file being replaced, for example "executable".
         if os.name != "nt" and os.path.isfile(path):
@@ -285,6 +356,7 @@ def receive_folder(
     sock: socket.socket,
     destination: str | None,
     size: int,
+    checksum,
     log: bool,
     invalid_names: str,
     detailed_log: bool = False
@@ -347,6 +419,7 @@ def receive_folder(
 
             if directory_path is not None:
                 os.makedirs(directory_path, exist_ok=True)
+                remove_leftovers(directory_path, log)
 
             directories.append(directory_path)
 
@@ -382,7 +455,7 @@ def receive_folder(
                     skipped_files += 1
 
             if saved_name is None:
-                discard(sock, file_size)
+                discard(sock, file_size, checksum)
                 progress["total"] = max(progress["total"] - file_size, 0)
                 continue
 
@@ -394,7 +467,7 @@ def receive_folder(
             if file_id(file_path) in written:
                 raise ValueError(f"Two files from the sender would be saved as the same file: {shown_name!r}")
 
-            receive_file(sock, file_path, file_size, log, shown_name, progress)
+            receive_file(sock, file_path, file_size, log, shown_name, checksum, progress)
 
             identity = file_id(file_path)
 
@@ -417,41 +490,18 @@ def receive_folder(
     return progress, skipped_files + list(chosen.values()).count(None)
 
 
-def accept(server_socket: socket.socket):
-    """accept() that can be stopped with Ctrl+C, which a blocking call ignores on Windows."""
-
-    server_socket.settimeout(0.5)
-
-    while True:
-        try:
-            return server_socket.accept()
-        except TimeoutError:
-            pass
-
-
-def open_connection(host: str, role: str, log: bool) -> socket.socket | None:
-    """Connect to the sender in the given role. Returns None if the connection is rejected."""
+def open_connection(host: str, role: str, log: bool) -> socket.socket:
+    """Connect to the sender in the given role."""
 
     if role == "client":
         conn = socket.create_connection((host, PORT))
         if log: print(f"Connected to server at {host}:{PORT}")
+        prepare(conn)
         return conn
 
-    with socket.socket() as server_socket:
-        server_socket.bind(('0.0.0.0', PORT))
-        server_socket.listen(1)
-        if log: print(f"Listening for a client on port {PORT}...")
-        conn, addr = accept(server_socket)
-
-    if log: print(f"Connection from {addr[0]}:{addr[1]} established.")
-
-    if addr[0] != host:
-        if log: print(f"Connection from {addr[0]} is not allowed (host {host} is not {addr[0]}). Closing connection.")
-        with conn:
-            conn.sendall(HOST_DENIED.ljust(10).encode())
-        return None
-
-    conn.sendall(HOST_READY.ljust(10).encode())
+    conn = wait_for(host, PORT, HOST_DENIED.ljust(10).encode(), log)
+    prepare(conn)
+    send_all(conn, HOST_READY.ljust(10).encode())
     return conn
 
 
@@ -476,12 +526,7 @@ def recv(
     if log: print(f"Receiver app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
 
     try:
-        connection = open_connection(host, role, log)
-
-        if connection is None:
-            return False
-
-        with connection as client_socket:
+        with open_connection(host, role, log) as client_socket:
 
             # The sender's protocol version, or HOST_DENIED in its place
             sender_protocol_version = recv_exact(client_socket, 10).decode().strip()
@@ -530,21 +575,23 @@ def recv(
                     raise ValueError("Destination path escapes global directory.")
 
             skipped = 0
+            checksum = hashlib.sha256()
 
             if tp == "file":
                 if destination is None:
-                    discard(client_socket, size)
+                    discard(client_socket, size, checksum)
                     received = 0
 
                 else:
                     os.makedirs(os.path.dirname(destination), exist_ok=True)
+                    remove_leftovers(os.path.dirname(destination), log)
 
                     if log: print(f"Receiving {format_bytes(size)} bytes of file data...")
 
-                    received = receive_file(client_socket, destination, size, log, relative_path)
+                    received = receive_file(client_socket, destination, size, log, relative_path, checksum)
 
             elif tp == "folder":
-                progress, skipped = receive_folder(client_socket, destination, size, log, invalid_names, detailed_log)
+                progress, skipped = receive_folder(client_socket, destination, size, checksum, log, invalid_names, detailed_log)
                 received = progress["received"]
 
             else:
@@ -555,9 +602,11 @@ def recv(
 
             # Only now does the sender report success
             try:
-                client_socket.sendall(HOST_SAVED.ljust(10).encode() + str(skipped).ljust(10).encode())
+                send_all(client_socket, HOST_SAVED.ljust(10).encode() + str(skipped).ljust(10).encode() + checksum.digest())
             except OSError:
                 if log: print("The sender is gone and could not be told that the transfer is saved.")
+
+            if log: print("Checksums match (SHA-256).")
 
             if destination is not None:
                 if log: print(f"{tp.capitalize()} '{relative_path}' with size {format_bytes(received)} received from {host}")
@@ -580,7 +629,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "receive",
         positionals={
             "global_dir": "directory to save into",
-            "host": "sender to connect to (client), or the only IP allowed to connect (server)"
+            "host": "sender to connect to (client), or the only one allowed to connect (server): its name or IP address"
         },
         options={"forced_relative_path": None, "role": DEFAULT_ROLE, "nolog": False, "invalid_names": "ask", "detailed_log": False}
     )

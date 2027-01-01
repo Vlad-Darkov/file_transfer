@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from http.client import HTTPException
@@ -28,11 +29,11 @@ def installed_from(path: str) -> str | None:
         return archive.comment.decode(errors="replace") or None
 
 
-def version_of(path: str) -> str:
-    """The app version of a built fitr. Read from the file, as an update replaces it while the old one runs."""
+def version_of(program) -> str:
+    """The app version of a built fitr, given as its path or as an open file."""
 
     try:
-        with zipfile.ZipFile(path) as archive:
+        with zipfile.ZipFile(program) as archive:
             source = archive.read("sender.py").decode()
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return "unknown"
@@ -41,8 +42,36 @@ def version_of(path: str) -> str:
     return match[1] if match else "unknown"
 
 
-def update(path: str, address: str, timeout: float) -> bool:
-    """Replace the program with the server's build if they differ. Returns True if replaced."""
+def can_ask() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def confirm_update(address: str, version: str) -> bool:
+    """Ask whether to install what the server offers. Without a terminal to ask in, the answer is no."""
+
+    if not can_ask():
+        return False
+
+    print(f"fitr {version} is available from {address}.")
+
+    try:
+        try:
+            answer = input("Is this the right server? Install it? [y/N] ")
+        except EOFError:  # On Windows, Ctrl+C during input() can show up as this
+            time.sleep(0.1)  # Lets the Ctrl+C arrive here, not later
+            answer = ""
+    except KeyboardInterrupt:
+        print()
+        raise SystemExit(130)
+
+    return answer.strip().lower() in ("y", "yes")
+
+
+def update(path: str, address: str, timeout: float, confirm=confirm_update) -> bool | None:
+    """Replace the program with the server's build if they differ and confirm(address, version) agrees.
+
+    Returns True if replaced, False if there is nothing new and None if it was not confirmed.
+    """
 
     address = address.removeprefix("http://").rstrip("/")
 
@@ -63,6 +92,9 @@ def update(path: str, address: str, timeout: float) -> bool:
 
     if latest[:2] != current[:2] or not zipfile.is_zipfile(io.BytesIO(latest)):
         raise ValueError("The server did not return a fitr program.")
+
+    if not confirm(address, version_of(io.BytesIO(latest))):
+        return None
 
     # Write next to the program and then swap, so that a failure can't leave half a file.
     handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
@@ -98,8 +130,18 @@ def auto_update(argv: list[str], quiet: bool) -> int | None:
     if not address:
         return None
 
+    def confirm(server: str, version: str) -> bool:
+        if quiet:
+            return False
+
+        if not can_ask():
+            print(f'fitr {version} is available from {server}. Run "fitr update" in a terminal to install it.')
+            return False
+
+        return confirm_update(server, version)
+
     try:
-        if not update(path, address, timeout=1):
+        if not update(path, address, timeout=1, confirm=confirm):
             return None
     except PermissionError:
         if not quiet: print(f"fitr can't update itself: no permission to write {path}")
@@ -149,6 +191,19 @@ def run(args: argparse.Namespace) -> int:
             return 1
         except UPDATE_ERRORS as e:
             print(f"Could not update from {address}: {e}")
+
+            if args.address:
+                break
+
+            address = _ask_address()
+            continue
+
+        if updated is None:
+            if not can_ask():
+                print('Not updated: run "fitr update" in a terminal, to confirm the server.')
+                break
+
+            print("Not updated.")
 
             if args.address:
                 break

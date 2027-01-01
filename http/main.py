@@ -33,10 +33,6 @@ def serve_fitr(name: str):
 
     return send_file(io.BytesIO(program.getvalue()), as_attachment=True, download_name=name)
 
-@app.route("/get/<path:path>")
-def serve_get_app(path):
-    return send_from_directory(BASE_DIR, path)
-
 @app.route("/<path:path>")
 def serve_static(path: str):
     return send_from_directory(STATIC_DIR, path)

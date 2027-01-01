@@ -1,9 +1,13 @@
 # Sending from the web page: the uploaded files are saved to a temporary folder and sent with sender.py
+#
+# The sender always works as the client, which takes no port here, so any number of transfers can run
+# at once. Each has a random id that only the page that started it knows: without it, a transfer
+# can't be watched or cancelled.
 
 import atexit
-import ipaddress
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -13,7 +17,7 @@ from flask import Blueprint, abort, jsonify, request
 from os.path import abspath, dirname, join as join_pths
 
 SENDER = join_pths(dirname(dirname(abspath(__file__))), "sender.py")
-ROLES = ("server", "client")
+KEEP_FINISHED = 100  # How many finished transfers can still be asked about
 
 web_send = Blueprint("web_send", __name__)
 
@@ -80,14 +84,30 @@ class Transfer:
             self.watcher.join(timeout=5)
 
 
-transfer: Transfer | None = None
-lock = threading.Lock()  # Only one transfer at a time: they all use the same port
+transfers: dict[str, Transfer] = {}  # By their ids, oldest first
+lock = threading.Lock()  # For changing transfers
 
 
 @atexit.register
-def _stop_transfer():
-    if transfer:
+def _stop_transfers():
+    for transfer in list(transfers.values()):
         transfer.cancel()
+
+
+def _add(transfer: Transfer) -> str:
+    """Remember a transfer, forget old finished ones and return the id of the new one."""
+
+    transfer_id = secrets.token_urlsafe(24)
+
+    with lock:
+        finished = [key for key, old in transfers.items() if old.state != "running"]
+
+        for key in finished[:max(len(finished) - KEEP_FINISHED, 0)]:
+            del transfers[key]
+
+        transfers[transfer_id] = transfer
+
+    return transfer_id
 
 
 def _error(message: str, status: int = 400):
@@ -116,56 +136,42 @@ def _save_uploads(uploads, folder: str):
 
 @web_send.post("/send")
 def start_send():
-    global transfer
-
     _require_page()
     request.max_form_parts = 100_000  # A folder can easily hold more than the default 1000 files
 
-    role = request.form.get("role")
     host = request.form.get("host", "").strip()
     uploads = [upload for upload in request.files.getlist("files") if upload.filename]
-
-    if role not in ROLES:
-        return _error("Choose server or client.")
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host):
         return _error("Enter the receiver's address.")
 
-    if role == "server":
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            return _error("In server mode, give the receiver as an IP address.")
-
     if not uploads:
         return _error("Choose files or a folder first.")
 
-    with lock:
-        if transfer and transfer.state == "running":
-            return _error("Another transfer is still running.", 409)
+    work_dir = tempfile.mkdtemp(prefix="fitr-web-")
+    files_dir = join_pths(work_dir, "files")
 
-        work_dir = tempfile.mkdtemp(prefix="fitr-web-")
-        files_dir = join_pths(work_dir, "files")
+    try:
+        os.mkdir(files_dir)
+        _save_uploads(uploads, files_dir)
 
-        try:
-            os.mkdir(files_dir)
-            _save_uploads(uploads, files_dir)
+        # One file or folder is sent as itself. Several are put straight into the receiver's folder.
+        names = os.listdir(files_dir)
+        target = names[0] if len(names) == 1 else "."
 
-            # One file or folder is sent as itself. Several are put straight into the receiver's folder.
-            names = os.listdir(files_dir)
-            target = names[0] if len(names) == 1 else "."
+        transfer = Transfer(work_dir, ["--role", "client", "--", files_dir, host, target])
 
-            transfer = Transfer(work_dir, ["--role", role, "--", files_dir, host, target])
+    except (OSError, ValueError) as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return _error(f"Could not prepare the files: {e}")
 
-        except (OSError, ValueError) as e:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            return _error(f"Could not prepare the files: {e}")
-
-    return jsonify(state="running")
+    return jsonify(id=_add(transfer), state="running")
 
 
-@web_send.get("/send/status")
-def send_status():
+@web_send.get("/send/status/<transfer_id>")
+def send_status(transfer_id: str):
+    transfer = transfers.get(transfer_id)
+
     if not transfer:
         return jsonify(state="idle", log="")
 
@@ -173,9 +179,10 @@ def send_status():
     return jsonify(state=state, log=transfer.log())
 
 
-@web_send.post("/send/cancel")
-def cancel_send():
+@web_send.post("/send/cancel/<transfer_id>")
+def cancel_send(transfer_id: str):
     _require_page()
+    transfer = transfers.get(transfer_id)
 
     if transfer:
         transfer.cancel()

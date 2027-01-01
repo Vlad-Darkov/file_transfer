@@ -1,6 +1,6 @@
 # Sends the target file or folder to the receiver
-APP_VERSION = "4.0.0"  # Version of this program
-PROTOCOL_VERSION = "4.0.0"  # Version of the transfer format, the same on both sides
+APP_VERSION = "5.0.0"  # Version of this program
+PROTOCOL_VERSION = "5.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -11,15 +11,17 @@ ROLES = ("server", "client")
 DEFAULT_ROLE = "server"
 HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
 HOST_SAVED = "SAVED"  # Sent by the receiver when everything is saved, followed by the number of skipped items
-# Format: {10-bytes protocol version}{6 bytes-type}{10 bytes-length of next element}{relative_path or empty}{20 bytes-size of file}{file data}
+# Format: {10-bytes protocol version}{6 bytes-type}{10 bytes-length of next element}{relative_path or empty}{20 bytes-size of file}{file data}{32 bytes-SHA-256 of the file data}
 
 import argparse
 import defaults
+import hashlib
 import io
 import socket
 import stat
 import sys
 import os.path
+from network import prepare, recv_some, send_all, wait_for
 from progress import end_progress, show_progress
 
 
@@ -33,27 +35,18 @@ def format_bytes(bytes_size: int, precision: int = 3) -> str:
         size /= 1000
     return "{size:.{precision}f} {units[-1]}"  # Fallback, should not reach here
 
-def accept(server_socket: socket.socket):
-    """accept() that can be stopped with Ctrl+C, which a blocking call ignores on Windows."""
-
-    server_socket.settimeout(0.5)
-
-    while True:
-        try:
-            return server_socket.accept()
-        except TimeoutError:
-            pass
-
-
 def send_file(
     conn: socket.socket,
     path: str,
     log: bool,
     name: str,
+    checksum,
     header: bytes = b"",
     folder: dict | None = None
 ) -> int:
-    """Send the header, the size and the data of one file, in chunks. Returns the size.
+    """Send the header, the size, the data and the SHA-256 of one file, in chunks. Returns the size.
+
+    checksum is the SHA-256 of the whole transfer, made of those of its files.
 
     Fails if the file changes while it is read. The last chunk is then not sent,
     so the receiver can't take the incomplete file for a complete one.
@@ -86,8 +79,9 @@ def send_file(
     with open(path, "rb") as f:
         before = os.fstat(f.fileno())
         size = before.st_size
-        conn.sendall(header + str(size).ljust(20).encode())
+        send_all(conn, header + str(size).ljust(20).encode())
         sent = 0
+        file_hash = hashlib.sha256()  # Filled chunk by chunk, so the file is never in memory as a whole
 
         while sent < size:
             chunk = f.read(min(CHUNK_SIZE, size - sent))
@@ -101,9 +95,13 @@ def send_file(
                 if (after.st_size, after.st_mtime_ns) != (size, before.st_mtime_ns):
                     raise OSError(f"File changed while being sent: {path}")
 
-            conn.sendall(chunk)
+            file_hash.update(chunk)
+            send_all(conn, chunk)
             sent += len(chunk)
             progress(sent)
+
+        send_all(conn, file_hash.digest())
+        checksum.update(file_hash.digest())
 
     if size == 0:
         progress(0)
@@ -144,7 +142,7 @@ def get_folder_size(path: str, max_level: int = 10, level: int = 0) -> tuple[int
     return size_estimate, complete
 
 
-def send_folder(conn: socket.socket, root: str, size_estimate: int, log: bool, detailed_log: bool = False) -> tuple[int, int]:
+def send_folder(conn: socket.socket, root: str, size_estimate: int, checksum, log: bool, detailed_log: bool = False) -> tuple[int, int]:
     """Send a folder and everything in it. Returns the bytes sent and the number of skipped items."""
 
     folder = {"sent": 0, "total": size_estimate, "detailed": detailed_log}
@@ -159,7 +157,7 @@ def send_folder(conn: socket.socket, root: str, size_estimate: int, log: bool, d
 
     def send_structure(path: str, relative_path: str, parents: set[str]):
         path_bytes = relative_path.replace(os.sep, "/").encode()
-        conn.sendall(b"d" + str(len(path_bytes)).ljust(10).encode() + path_bytes)
+        send_all(conn, b"d" + str(len(path_bytes)).ljust(10).encode() + path_bytes)
 
         parents = parents | {os.path.realpath(path)}
 
@@ -186,34 +184,35 @@ def send_folder(conn: socket.socket, root: str, size_estimate: int, log: bool, d
                 name_bytes = name.encode()
                 header = b"f" + str(len(name_bytes)).ljust(10).encode() + name_bytes
                 shown_name = os.path.join(relative_path, name).replace(os.sep, "/")
-                send_file(conn, full_path, log, shown_name, header, folder)
+                send_file(conn, full_path, log, shown_name, checksum, header, folder)
 
             else:
                 skip(full_path, "not a regular file")
 
-        conn.sendall(b"!")
+        send_all(conn, b"!")
 
     send_structure(root, "", set())
     end_progress()
     return folder["sent"], skipped
 
 
-def wait_for_receiver(conn: socket.socket, log: bool) -> int:
+def wait_for_receiver(conn: socket.socket, checksum: bytes, log: bool) -> int:
     """Wait until the receiver has saved everything. Returns the number of items it skipped.
+
+    Fails if what it received doesn't have the checksum of what was sent.
 
     That can take a while: the receiver may be asking its user for a name.
     """
 
     if log: print("Waiting for the receiver to save everything...")
 
-    conn.settimeout(0.5)  # A blocking recv() ignores Ctrl+C on Windows
     reply = bytearray()
 
-    while len(reply) < 20:
+    length = 20 + len(checksum)
+
+    while len(reply) < length:
         try:
-            chunk = conn.recv(20 - len(reply))
-        except TimeoutError:
-            continue
+            chunk = recv_some(conn, length - len(reply))
         except ConnectionError:
             chunk = b""
 
@@ -222,41 +221,35 @@ def wait_for_receiver(conn: socket.socket, log: bool) -> int:
 
         reply.extend(chunk)
 
-    if len(reply) < 20 or reply[:10].decode(errors="replace").strip() != HOST_SAVED:
+    if len(reply) < length or reply[:10].decode(errors="replace").strip() != HOST_SAVED:
         raise ConnectionError("The receiver did not confirm that it saved everything. It was cancelled, it failed or it has another version.")
 
-    return int(reply[10:])
+    if reply[20:] != checksum:
+        raise ConnectionError("Checksum mismatch: the receiver did not get the same data as was sent.")
+
+    if log: print("Checksums match (SHA-256).")
+
+    return int(reply[10:20])
 
 
 def open_connection(host: str, role: str, log: bool) -> socket.socket | None:
     """Connect to the receiver in the given role. Returns None if the connection is rejected."""
 
     if role == "server":
-        with socket.socket() as server_socket:
-            server_socket.bind(('0.0.0.0', PORT))
-            server_socket.listen(1)
-            if log: print(f"Listening for a client on port {PORT}...")
-            conn, addr = accept(server_socket)
-
-        if log: print(f"Connection from {addr[0]}:{addr[1]} established.")
-
-        if addr[0] != host:
-            if log: print(f"Connection from {addr[0]} is not allowed (host {host} is not {addr[0]}). Closing connection.")
-            with conn:
-                conn.sendall(HOST_DENIED.ljust(10).encode())
-            return None
-
-        if log: print(f"Connection from {addr[0]} is allowed. Sending transfer information...")
+        conn = wait_for(host, PORT, HOST_DENIED.ljust(10).encode(), log)
+        if log: print("Sending transfer information...")
+        prepare(conn)
         return conn
 
     conn = socket.create_connection((host, PORT))
     if log: print(f"Connected to server at {host}:{PORT}")
+    prepare(conn)
 
     # Wait for the receiver to accept us before sending anything.
     reply = bytearray()
 
     while len(reply) < 10:
-        chunk = conn.recv(10 - len(reply))
+        chunk = recv_some(conn, 10 - len(reply))
 
         if not chunk:
             conn.close()
@@ -302,33 +295,34 @@ def send(
         return False
 
     with conn:  # Closed on errors too, so the receiver doesn't keep waiting
-        conn.sendall(PROTOCOL_VERSION.ljust(10).encode())
+        send_all(conn, PROTOCOL_VERSION.ljust(10).encode())
 
         source_path = os.path.join(global_dir, relative_path)
         tp = "folder" if os.path.isdir(source_path) else "file"
 
-        conn.sendall(tp.ljust(6).encode())
+        send_all(conn, tp.ljust(6).encode())
 
         target_path = relative_path if remote_relative_path is None else remote_relative_path
         relative_path_bytes = target_path.replace(os.sep, "/").encode()
-        conn.sendall(str(len(relative_path_bytes)).ljust(10).encode())
-        conn.sendall(relative_path_bytes)
+        send_all(conn, str(len(relative_path_bytes)).ljust(10).encode())
+        send_all(conn, relative_path_bytes)
 
         if log: print(f"Sending {tp} '{relative_path}' to {host}{t}...")
 
         skipped = 0
+        checksum = hashlib.sha256()
 
         if tp == "file":
-            sent = send_file(conn, source_path, log, relative_path)
+            sent = send_file(conn, source_path, log, relative_path, checksum)
 
         else:
             size_estimate, complete_size_estimate = get_folder_size(source_path)
-            conn.sendall(str(size_estimate).ljust(20).encode())
+            send_all(conn, str(size_estimate).ljust(20).encode())
 
             if log: print(f"Sending {'' if complete_size_estimate else 'more than '}{format_bytes(size_estimate)} bytes of folder data...")
-            sent, skipped = send_folder(conn, source_path, size_estimate, log, detailed_log)
+            sent, skipped = send_folder(conn, source_path, size_estimate, checksum, log, detailed_log)
 
-        skipped_by_receiver = wait_for_receiver(conn, log)
+        skipped_by_receiver = wait_for_receiver(conn, checksum.digest(), log)
 
     if log: print(f"{tp.capitalize()} '{relative_path}' with size {format_bytes(sent)} sent to {host}{t}")
 
@@ -352,7 +346,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "send",
         positionals={
             "global_dir": "base directory on this machine",
-            "host": "receiver to connect to (client), or the only IP allowed to connect (server)",
+            "host": "receiver to connect to (client), or the only one allowed to connect (server): its name or IP address",
             "relative_path": "file or folder to send, relative to global_dir"
         },
         options={"remote_relative_path": None, "role": DEFAULT_ROLE, "nolog": False, "detailed_log": False}

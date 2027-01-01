@@ -25,13 +25,7 @@
             <label>Files <input type="file" id="files" multiple/></label>
             <label>or a whole folder <input type="file" id="folder" webkitdirectory/></label>
             <label>Receiver address <input type="text" id="host" placeholder="192.168.1.20" required/></label>
-            <label>This server works as
-                <select id="role">
-                    <option value="server">Server: waits for the receiver to connect</option>
-                    <option value="client">Client: connects to the receiver</option>
-                </select>
-            </label>
-            <p><span id="hint-text"></span><br/><code id="hint-command"></code></p>
+            <p>Before pressing Send, run on the receiver:<br/><code id="hint-command"></code></p>
             <button type="submit" id="send">Send</button>
             <button type="button" id="cancel" disabled>Cancel</button>
         </form>
@@ -46,6 +40,7 @@
             const element = id => document.getElementById(id);
             const headers = {"X-Fitr": "1"};
             let upload = null;  // The request that is uploading to this server, if any
+            let transferId = sessionStorage.getItem("transfer");  // The transfer of this tab, if any
 
             function show(text) {
                 element("status").hidden = false;
@@ -58,24 +53,18 @@
             }
 
             // The command that has to run on the other machine
-            function updateHint() {
+            function showHint() {
                 const local = ["localhost", "127.0.0.1"].includes(location.hostname);
                 const server = local ? "<this-computer's-IP>" : location.hostname;
-                const waits = element("role").value === "server";
 
-                element("hint-text").textContent = waits
-                    ? "After pressing Send, run on the receiver:"
-                    : "Before pressing Send, run on the receiver:";
-                element("hint-command").textContent = waits
-                    ? `fitr receive <folder> ${server}`
-                    : `fitr receive <folder> ${server} --role server`;
+                element("hint-command").textContent = `fitr receive <folder> ${server} --role server`;
             }
 
             async function poll() {
                 let status;
 
                 try {
-                    status = await (await fetch("/send/status")).json();
+                    status = await (await fetch(`/send/status/${transferId}`)).json();
                 } catch {
                     show("Lost contact with the server.");
                     setBusy(false);
@@ -95,7 +84,6 @@
                 event.preventDefault();
 
                 const data = new FormData();
-                data.append("role", element("role").value);
                 data.append("host", element("host").value);
 
                 for (const input of [element("files"), element("folder")])
@@ -119,6 +107,8 @@
                     upload = null;
 
                     if (request.status === 200) {
+                        transferId = JSON.parse(request.responseText).id;
+                        sessionStorage.setItem("transfer", transferId);
                         poll();
                         return;
                     }
@@ -139,12 +129,13 @@
                 if (upload)
                     upload.abort();
                 else
-                    await fetch("/send/cancel", {method: "POST", headers});
+                    await fetch(`/send/cancel/${transferId}`, {method: "POST", headers});
             });
 
-            element("role").addEventListener("change", updateHint);
-            updateHint();
-            poll();  // Show a transfer that is already running
+            showHint();
+
+            if (transferId)
+                poll();  // Show the transfer of this tab again after a reload
         </script>
     </body>
 </html>
