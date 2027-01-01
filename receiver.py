@@ -1,6 +1,7 @@
 
 # Receives the target file or folder from the sender
-VERSION = "3.0.0"
+APP_VERSION = "3.0.0"  # Version of this program
+PROTOCOL_VERSION = "3.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -12,7 +13,7 @@ DEFAULT_ROLE = "client"
 HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
 
 # Transfer format:
-# {10 bytes version}
+# {10 bytes protocol version}
 # {6 bytes type}
 # {10 bytes path length}
 # {relative path}
@@ -34,6 +35,7 @@ import io
 import socket
 import sys
 import os
+from progress import show_progress
 
 
 def format_bytes(bytes_size: int, precision: int = 3) -> str:
@@ -97,13 +99,11 @@ def receive_file(
                 progress["received"] += len(chunk)
 
                 if log:
-                    total = progress["total"]
-                    percent = min(progress["received"] * 100 // total, 100) if total > 0 else 0
-                    print(f"\rReceiving folder {'▬' * percent}{' ' * (100 - percent)} {percent}% ({format_bytes(progress['received'])}/{format_bytes(total)})...          ", end="", flush=True)
+                    done, total = progress["received"], progress["total"]
+                    show_progress("Receiving folder", done, total, f"({format_bytes(done)}/{format_bytes(total)})")
 
             elif log:
-                percent = min(received * 100 // size, 100) if size > 0 else 0
-                print(f"\rReceiving {'▬' * percent}{' ' * (100 - percent)} {percent}% ({format_bytes(received)}/{format_bytes(size)})...          ", end="", flush=True)
+                show_progress("Receiving", received, size, f"({format_bytes(received)}/{format_bytes(size)})")
 
     return received
 
@@ -242,7 +242,7 @@ def recv(
 
     log = not nolog
 
-    if log: print(f"Receiver version: {VERSION}")
+    if log: print(f"Receiver app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
 
     try:
         connection = open_connection(host, role, log)
@@ -252,18 +252,18 @@ def recv(
 
         with connection as client_socket:
 
-            version_data = recv_exact(client_socket, 10)
-            version = version_data.decode().strip()
+            # The sender's protocol version, or HOST_DENIED in its place
+            sender_protocol_version = recv_exact(client_socket, 10).decode().strip()
 
-            if version == HOST_DENIED:
+            if sender_protocol_version == HOST_DENIED:
                 if log: print("Transfer rejected: this receiver host is not allowed by the sender.")
                 return False
 
-            if version != VERSION:
-                if log: print(f"Version mismatch: sender version {version} != receiver version {VERSION}. Closing connection.")
+            if sender_protocol_version != PROTOCOL_VERSION:
+                if log: print(f"Protocol version mismatch: sender {sender_protocol_version} != receiver {PROTOCOL_VERSION}. Closing connection.")
                 return False
 
-            if log: print(f"Sender version: {version}")
+            if log: print(f"Sender protocol version: {sender_protocol_version}")
             if log: print("Receiving transfer information...")
 
             tp = recv_exact(client_socket, 6).decode().strip()
@@ -364,7 +364,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=f"Receive a file or folder. Receiver version: {VERSION}")
+    parser = argparse.ArgumentParser(description=f"Receive a file or folder. Receiver app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
     add_arguments(parser)
     return run(defaults.parse_args(parser, argv))
 

@@ -1,5 +1,6 @@
 # Sends the target file or folder to the receiver
-VERSION = "3.0.0"
+APP_VERSION = "3.0.0"  # Version of this program
+PROTOCOL_VERSION = "3.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -9,7 +10,7 @@ PORT = 12345
 ROLES = ("server", "client")
 DEFAULT_ROLE = "server"
 HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
-# Format: {10-bytes version string}{6 bytes-type}{10 bytes-length of next element}{relative_path or empty}{20 bytes-size of file}{file data}
+# Format: {10-bytes protocol version}{6 bytes-type}{10 bytes-length of next element}{relative_path or empty}{20 bytes-size of file}{file data}
 
 import argparse
 import defaults
@@ -17,6 +18,7 @@ import io
 import socket
 import sys
 import os.path
+from progress import show_progress
 import threading
 import queue
 
@@ -184,7 +186,7 @@ def send(
         raise ValueError(f"Unknown connection role: {role!r}")
 
     log = not nolog
-    if log: print(f"Sender version: {VERSION}")
+    if log: print(f"Sender app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
 
     t = f" as '{remote_relative_path}'" if remote_relative_path is not None else ""
 
@@ -194,7 +196,7 @@ def send(
     if conn is None:
         return False
 
-    conn.sendall(VERSION.ljust(10).encode())
+    conn.sendall(PROTOCOL_VERSION.ljust(10).encode())
 
     tp = "file"
     if os.path.isdir(os.path.join(global_dir, relative_path)):
@@ -224,8 +226,7 @@ def send(
                     break
                 conn.sendall(chunk)
                 sent += len(chunk)
-                percent = sent*100//size if size > 0 else 0
-                if log: print(f"\rSending {'▬'*int(percent)+' '*int(100-int(percent))} {percent}% ({format_bytes(sent)}/{format_bytes(size)}) of file data...          ", end="", flush=True)
+                if log: show_progress("Sending", sent, size, f"({format_bytes(sent)}/{format_bytes(size)})")
 
     elif tp == "folder":
         def get_folder_size(path: str, max_level=10, level: int=0) -> tuple[int, bool]:
@@ -249,12 +250,9 @@ def send(
             if not log:
                 return
 
-            if sent > complete_size:  # The size estimate was incomplete, so the total is unknown.
-                print(f"\rSending {' '*100} ({format_bytes(sent)}/unknown) of folder data...          ", end="", flush=True)
-                return
-
-            percent = sent*100//complete_size if complete_size > 0 else 100
-            print(f"\rSending {'▬'*percent}{' '*(100-percent)} {percent}% ({format_bytes(sent)}/{format_bytes(complete_size)}) of folder data...          ", end="", flush=True)
+            total = complete_size if sent <= complete_size else None  # The size estimate was incomplete, so the total is unknown.
+            amounts = f"({format_bytes(sent)}/{'unknown' if total is None else format_bytes(total)})"
+            show_progress("Sending folder", sent, total, amounts)
 
         sender = QueueSender(conn, complete_size=size_estimate, log_fn=log_fn)
         
@@ -355,7 +353,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=f"Send a file or folder. Sender version: {VERSION}")
+    parser = argparse.ArgumentParser(description=f"Send a file or folder. Sender app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
     add_arguments(parser)
     return run(defaults.parse_args(parser, argv))
 

@@ -1,4 +1,4 @@
-# Saved default arguments (--set_default) and positional argument order (--set_format)
+# Saved default arguments (--set_defaults) and positional argument order (--set_format)
 # of "send" and "receive".
 # They are kept in the settings store of the system, so this program edits no files itself:
 #   Windows: the registry    macOS: "defaults"    Linux: "dconf"
@@ -123,7 +123,7 @@ def add_arguments(
     positionals: dict[str, str],
     options: dict[str, object]
 ):
-    """Add the positional arguments, --set_default and --set_format.
+    """Add the positional arguments, --set_defaults and --set_format.
 
     positionals maps each name to its help, in the standard order. options maps each option's name to its
     built-in value.
@@ -141,7 +141,7 @@ def add_arguments(
         help="; ".join(f"{name}: {positionals[name]}" for name in order)
     )
     parser.add_argument(
-        "--set_default",
+        "--set_defaults",
         action="store_true",
         help=f"don't {command}, but save the arguments given here as defaults. They replace the ones saved "
              f"before, so with no arguments the defaults are cleared. Use \"{KEEP}\" to skip a positional one. "
@@ -186,11 +186,11 @@ def parse_args(parser: argparse.ArgumentParser, argv: list[str] | None = None) -
         args.arg_parser.error(f"unrecognized arguments: {' '.join(args.values[len(args.positionals):])}")
 
     if args.set_format is not None:
-        others = args.values or args.set_default or any(getattr(args, name) is not None for name in args.options)
+        others = args.values or args.set_defaults or any(getattr(args, name) is not None for name in args.options)
 
         if others:
             args.arg_parser.error("--set_format can't be combined with other arguments")
-    elif not args.set_default:
+    elif not args.set_defaults:
         _fill(args)
 
     return args
@@ -208,7 +208,7 @@ def _fill(args: argparse.Namespace):
 
     if required:
         args.arg_parser.error(
-            f"the following arguments are required: {', '.join(required)} (or save them with --set_default)"
+            f"the following arguments are required: {', '.join(required)} (or save them with --set_defaults)"
         )
 
     for name in names:
@@ -220,12 +220,12 @@ def _fill(args: argparse.Namespace):
 
 
 def save(args: argparse.Namespace) -> int | None:
-    """Do --set_default or --set_format and return the exit code. None if neither was given."""
+    """Do --set_defaults or --set_format and return the exit code. None if neither was given."""
 
     if args.set_format is not None:
         return _save_format(args)
 
-    if args.set_default:
+    if args.set_defaults:
         return _save_defaults(args)
 
     return None

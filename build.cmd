@@ -26,7 +26,7 @@ if errorlevel 1 (
 set "WORK=%TEMP%\fitr-build-%RANDOM%%RANDOM%"
 mkdir "%WORK%\app" || goto :fail
 
-for %%f in (sender.py receiver.py update.py defaults.py) do (
+for %%f in (sender.py receiver.py update.py defaults.py progress.py) do (
     copy /y "%%f" "%WORK%\app\" >nul || goto :fail
 )
 copy /y fitr_cli.py "%WORK%\app\__main__.py" >nul || goto :fail
