@@ -155,7 +155,7 @@ def start_send():
             names = os.listdir(files_dir)
             target = names[0] if len(names) == 1 else "."
 
-            transfer = Transfer(work_dir, ["--role", role, "--", files_dir, target, host])
+            transfer = Transfer(work_dir, ["--role", role, "--", files_dir, host, target])
 
         except (OSError, ValueError) as e:
             shutil.rmtree(work_dir, ignore_errors=True)

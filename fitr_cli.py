@@ -10,7 +10,8 @@ import update
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fitr", description="Send files and folders between two machines.")
-    parser.add_argument("--version", action="version", version=f"%(prog)s app version {sender.APP_VERSION}, protocol version {sender.PROTOCOL_VERSION}")
+    version = f"fitr app version {sender.APP_VERSION}, protocol version {sender.PROTOCOL_VERSION}"
+    parser.add_argument("--version", action="version", version=version)
     commands = parser.add_subparsers(dest="command", required=True)
 
     for name, aliases, module, summary in (
@@ -24,6 +25,7 @@ def _build_parser() -> argparse.ArgumentParser:
             description += f" Short: {', '.join(f'fitr {alias}' for alias in aliases)}"
 
         subparser = commands.add_parser(name, aliases=aliases, help=summary, description=description)
+        subparser.add_argument("--version", action="version", version=version)
         module.add_arguments(subparser)
         subparser.set_defaults(run=module.run)
 

@@ -1,6 +1,6 @@
 # Sends the target file or folder to the receiver
-APP_VERSION = "3.0.0"  # Version of this program
-PROTOCOL_VERSION = "3.0.0"  # Version of the transfer format, the same on both sides
+APP_VERSION = "4.0.0"  # Version of this program
+PROTOCOL_VERSION = "4.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -10,96 +10,17 @@ PORT = 12345
 ROLES = ("server", "client")
 DEFAULT_ROLE = "server"
 HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
+HOST_SAVED = "SAVED"  # Sent by the receiver when everything is saved, followed by the number of skipped items
 # Format: {10-bytes protocol version}{6 bytes-type}{10 bytes-length of next element}{relative_path or empty}{20 bytes-size of file}{file data}
 
 import argparse
 import defaults
 import io
 import socket
+import stat
 import sys
 import os.path
-from progress import show_progress
-import threading
-import queue
-
-
-class QueueSender:
-    def __init__(
-        self,
-        conn: socket.socket,
-        complete_size: int = -1,
-        log_fn=lambda x, y: None,
-        chunk_size: int = CHUNK_SIZE
-    ):
-        self.conn = conn
-        self.log_fn = log_fn
-        self.complete_size = complete_size
-        self.chunk_size = chunk_size
-        self.queue = queue.Queue()
-        self.error = None
-        self.finished = False
-        self.sent = 0
-
-        self.sender_thread = threading.Thread(
-            target=self._sender
-        )
-        self.sender_thread.start()
-
-    def send(self, data: bytes, count: bool = True):
-        """Queue data for sending. Pass count=False for data that isn't part of the progress."""
-
-        if self.finished:
-            raise RuntimeError("Cannot send after finish().")
-
-        if self.error is not None:
-            raise self.error
-
-        self.queue.put((data, count))
-
-    def _sender(self):
-        try:
-            while True:
-                item = self.queue.get()
-
-                try:
-                    if item is None:
-                        break
-
-                    data, count = item
-
-                    for i in range(0, len(data), self.chunk_size):
-                        chunk = data[i:i + self.chunk_size]
-                        self.conn.sendall(chunk)
-
-                        if count:
-                            self.sent += len(chunk)
-                            self.log_fn(self.sent, self.complete_size)
-
-                finally:
-                    self.queue.task_done()
-
-        except Exception as e:
-            self.error = e
-
-    def finish(self):
-        if self.finished:
-            return
-
-        self.finished = True
-
-        # Signal that no more data will be queued.
-        self.queue.put(None)
-
-        # Wait until the sender thread has transmitted everything.
-        self.sender_thread.join()
-
-        # Close the connection only after transmission finishes.
-        self.conn.close()
-
-        if self.error is not None:
-            raise self.error
-
-        return self.sent
+from progress import end_progress, show_progress
 
 
 def format_bytes(bytes_size: int, precision: int = 3) -> str:
@@ -122,6 +43,189 @@ def accept(server_socket: socket.socket):
             return server_socket.accept()
         except TimeoutError:
             pass
+
+
+def send_file(
+    conn: socket.socket,
+    path: str,
+    log: bool,
+    name: str,
+    header: bytes = b"",
+    folder: dict | None = None
+) -> int:
+    """Send the header, the size and the data of one file, in chunks. Returns the size.
+
+    Fails if the file changes while it is read. The last chunk is then not sent,
+    so the receiver can't take the incomplete file for a complete one.
+    """
+
+    # Checked before opening: opening a pipe would wait forever.
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError(f"Not a regular file: {path}")
+
+    def progress(done: int):
+        if not log:
+            return
+
+        amounts = f"{format_bytes(done)}/{format_bytes(size)}"
+
+        if folder is None:
+            show_progress("Sending", done, size, f"({amounts})", name)
+            return
+
+        total_sent = folder["sent"] + done
+        total = folder["total"] if total_sent <= folder["total"] else None  # The size estimate was too small
+        folder_amounts = f"{format_bytes(total_sent)}/{'unknown' if total is None else format_bytes(total)}"
+
+        if folder["detailed"]:
+            show_progress("Sending", done, size, f"({amounts}, folder {folder_amounts})", name)
+        else:
+            show_progress("Sending folder", total_sent, total, f"({folder_amounts})")
+
+    # Opened before anything is sent, so a file that can't be opened leaves no half-sent header.
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        size = before.st_size
+        conn.sendall(header + str(size).ljust(20).encode())
+        sent = 0
+
+        while sent < size:
+            chunk = f.read(min(CHUNK_SIZE, size - sent))
+
+            if not chunk:
+                raise OSError(f"File got shorter while being sent: {path}")
+
+            if sent + len(chunk) == size:  # The last chunk
+                after = os.fstat(f.fileno())
+
+                if (after.st_size, after.st_mtime_ns) != (size, before.st_mtime_ns):
+                    raise OSError(f"File changed while being sent: {path}")
+
+            conn.sendall(chunk)
+            sent += len(chunk)
+            progress(sent)
+
+    if size == 0:
+        progress(0)
+
+    if folder is None or folder["detailed"]:
+        end_progress()  # Keep the finished line. One line for a whole folder is redrawn instead
+
+    if folder is not None:
+        folder["sent"] += sent
+
+    return sent
+
+
+def get_folder_size(path: str, max_level: int = 10, level: int = 0) -> tuple[int, bool]:
+    """Estimate the size of a folder. The second value is False if it was too deep to count it all."""
+
+    if level > max_level:
+        return 0, False
+
+    size_estimate = 0
+    complete = True
+
+    for name in os.listdir(path):
+        full_path = os.path.join(path, name)
+
+        try:
+            info = os.stat(full_path)
+        except OSError:  # For example a broken link. Sending the folder deals with it.
+            continue
+
+        if stat.S_ISDIR(info.st_mode):
+            fs = get_folder_size(full_path, max_level, level + 1)
+            size_estimate += fs[0]
+            complete &= fs[1]
+        elif stat.S_ISREG(info.st_mode):
+            size_estimate += info.st_size
+
+    return size_estimate, complete
+
+
+def send_folder(conn: socket.socket, root: str, size_estimate: int, log: bool, detailed_log: bool = False) -> tuple[int, int]:
+    """Send a folder and everything in it. Returns the bytes sent and the number of skipped items."""
+
+    folder = {"sent": 0, "total": size_estimate, "detailed": detailed_log}
+    skipped = 0
+
+    def skip(path: str, reason: str):
+        nonlocal skipped
+        skipped += 1
+        if log:
+            end_progress()
+            print(f"Skipped '{path}': {reason}")
+
+    def send_structure(path: str, relative_path: str, parents: set[str]):
+        path_bytes = relative_path.replace(os.sep, "/").encode()
+        conn.sendall(b"d" + str(len(path_bytes)).ljust(10).encode() + path_bytes)
+
+        parents = parents | {os.path.realpath(path)}
+
+        for name in os.listdir(path):
+            full_path = os.path.join(path, name)
+
+            try:
+                mode = os.stat(full_path).st_mode
+            except OSError as e:
+                # The entry is there, but what it links to isn't.
+                if not (os.path.islink(full_path) or (isinstance(e, FileNotFoundError) and os.path.lexists(full_path))):
+                    raise
+
+                skip(full_path, "broken link")
+                continue
+
+            if stat.S_ISDIR(mode):
+                if os.path.realpath(full_path) in parents:
+                    skip(full_path, "link back to a parent folder")
+                else:
+                    send_structure(full_path, os.path.join(relative_path, name), parents)
+
+            elif stat.S_ISREG(mode):
+                name_bytes = name.encode()
+                header = b"f" + str(len(name_bytes)).ljust(10).encode() + name_bytes
+                shown_name = os.path.join(relative_path, name).replace(os.sep, "/")
+                send_file(conn, full_path, log, shown_name, header, folder)
+
+            else:
+                skip(full_path, "not a regular file")
+
+        conn.sendall(b"!")
+
+    send_structure(root, "", set())
+    end_progress()
+    return folder["sent"], skipped
+
+
+def wait_for_receiver(conn: socket.socket, log: bool) -> int:
+    """Wait until the receiver has saved everything. Returns the number of items it skipped.
+
+    That can take a while: the receiver may be asking its user for a name.
+    """
+
+    if log: print("Waiting for the receiver to save everything...")
+
+    conn.settimeout(0.5)  # A blocking recv() ignores Ctrl+C on Windows
+    reply = bytearray()
+
+    while len(reply) < 20:
+        try:
+            chunk = conn.recv(20 - len(reply))
+        except TimeoutError:
+            continue
+        except ConnectionError:
+            chunk = b""
+
+        if not chunk:
+            break
+
+        reply.extend(chunk)
+
+    if len(reply) < 20 or reply[:10].decode(errors="replace").strip() != HOST_SAVED:
+        raise ConnectionError("The receiver did not confirm that it saved everything. It was cancelled, it failed or it has another version.")
+
+    return int(reply[10:])
 
 
 def open_connection(host: str, role: str, log: bool) -> socket.socket | None:
@@ -180,7 +284,8 @@ def send(
     host: str,
     nolog: bool = False,
     remote_relative_path: str | None = None,
-    role: str = DEFAULT_ROLE
+    role: str = DEFAULT_ROLE,
+    detailed_log: bool = False
 ) -> bool:
     if role not in ROLES:
         raise ValueError(f"Unknown connection role: {role!r}")
@@ -196,109 +301,46 @@ def send(
     if conn is None:
         return False
 
-    conn.sendall(PROTOCOL_VERSION.ljust(10).encode())
+    with conn:  # Closed on errors too, so the receiver doesn't keep waiting
+        conn.sendall(PROTOCOL_VERSION.ljust(10).encode())
 
-    tp = "file"
-    if os.path.isdir(os.path.join(global_dir, relative_path)):
-        tp = "folder"
+        source_path = os.path.join(global_dir, relative_path)
+        tp = "folder" if os.path.isdir(source_path) else "file"
 
-    conn.sendall(tp.ljust(6).encode())
+        conn.sendall(tp.ljust(6).encode())
 
-    target_path = relative_path if remote_relative_path is None else remote_relative_path
-    relative_path_bytes = target_path.replace(os.sep, "/").encode()
-    conn.sendall(str(len(relative_path_bytes)).ljust(10).encode())
-    conn.sendall(relative_path_bytes)
-    
-    if log: print(f"Sending {tp} '{relative_path}' to {host}{t}...")
+        target_path = relative_path if remote_relative_path is None else remote_relative_path
+        relative_path_bytes = target_path.replace(os.sep, "/").encode()
+        conn.sendall(str(len(relative_path_bytes)).ljust(10).encode())
+        conn.sendall(relative_path_bytes)
 
-    sent = 0
+        if log: print(f"Sending {tp} '{relative_path}' to {host}{t}...")
 
-    if tp == "file":
-        size = os.path.getsize(os.path.join(global_dir, relative_path))
-        conn.sendall(str(size).ljust(20).encode())
+        skipped = 0
 
-        if log: print(f"Sending {format_bytes(size)} bytes of file data...")
+        if tp == "file":
+            sent = send_file(conn, source_path, log, relative_path)
 
-        with open(os.path.join(global_dir, relative_path), 'rb') as f:
-            while True:
-                chunk = f.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                conn.sendall(chunk)
-                sent += len(chunk)
-                if log: show_progress("Sending", sent, size, f"({format_bytes(sent)}/{format_bytes(size)})")
+        else:
+            size_estimate, complete_size_estimate = get_folder_size(source_path)
+            conn.sendall(str(size_estimate).ljust(20).encode())
 
-    elif tp == "folder":
-        def get_folder_size(path: str, max_level=10, level: int=0) -> tuple[int, bool]:
-            if level > max_level:
-                return 0, False
-            size_estimate = 0
-            complete = True
-            for name in os.listdir(path):
-                full_path = os.path.join(path, name)
-                if os.path.isdir(full_path):
-                    fs = get_folder_size(full_path, max_level, level + 1)
-                    size_estimate += fs[0]
-                    complete &= fs[1]
-                else:
-                    size_estimate += os.path.getsize(full_path)
-            return size_estimate, complete
-        size_estimate, complete_size_estimate = get_folder_size(os.path.join(global_dir, relative_path))
-        conn.sendall(str(size_estimate).ljust(20).encode())
+            if log: print(f"Sending {'' if complete_size_estimate else 'more than '}{format_bytes(size_estimate)} bytes of folder data...")
+            sent, skipped = send_folder(conn, source_path, size_estimate, log, detailed_log)
 
-        def log_fn(sent: int, complete_size: int):
-            if not log:
-                return
+        skipped_by_receiver = wait_for_receiver(conn, log)
 
-            total = complete_size if sent <= complete_size else None  # The size estimate was incomplete, so the total is unknown.
-            amounts = f"({format_bytes(sent)}/{'unknown' if total is None else format_bytes(total)})"
-            show_progress("Sending folder", sent, total, amounts)
+    if log: print(f"{tp.capitalize()} '{relative_path}' with size {format_bytes(sent)} sent to {host}{t}")
 
-        sender = QueueSender(conn, complete_size=size_estimate, log_fn=log_fn)
-        
-        def send_structure(path: str, conn: socket.socket, relative_path: str = ""):
-            sender.send(b"d", count=False)
+    if skipped:
+        if log: print(f"Items skipped: {skipped}, see above.")
 
-            path_bytes = relative_path.replace(os.sep, "/").encode()
-            sender.send(str(len(path_bytes)).ljust(10).encode(), count=False)
-            sender.send(path_bytes, count=False)
+    if skipped_by_receiver:
+        if log: print(f"Items the receiver skipped: {skipped_by_receiver}, see its output.")
 
-            for name in os.listdir(path):
-                full_path = os.path.join(path, name)
-
-                if os.path.isdir(full_path):
-                    send_structure(
-                        full_path,
-                        conn,
-                        os.path.join(relative_path, name)
-                    )
-                else:
-                    name_bytes = name.encode()
-
-                    sender.send(b"f", count=False)
-                    sender.send(str(len(name_bytes)).ljust(10).encode(), count=False)
-                    sender.send(name_bytes, count=False)
-                    sender.send(str(os.path.getsize(full_path)).ljust(20).encode(), count=False)
-
-                    with open(full_path, 'rb') as f:
-                        sender.send(f.read())
-
-            sender.send(b"!", count=False)
-
-
-        if log: print(f"Sending {'' if complete_size_estimate else 'more than '}{format_bytes(size_estimate)} bytes of folder data...")
-        try:
-            send_structure(os.path.join(global_dir, relative_path), conn)
-        finally:
-            sent = sender.finish()
- 
-    else:
-        if log: print(f"Unknown type '{tp}' to send. Closing connection.")
-        conn.close()
+    if skipped or skipped_by_receiver:
         return False
-    
-    if log: print(f"\n{tp.capitalize()} '{relative_path}' with size {format_bytes(sent) if sent is not None else 'error'} sent to {host}{t}")
-    conn.close()
+
     return True
 
 
@@ -310,15 +352,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "send",
         positionals={
             "global_dir": "base directory on this machine",
-            "relative_path": "file or folder to send, relative to global_dir",
-            "host": "receiver to connect to (client), or the only IP allowed to connect (server)"
+            "host": "receiver to connect to (client), or the only IP allowed to connect (server)",
+            "relative_path": "file or folder to send, relative to global_dir"
         },
-        options={"remote_relative_path": None, "role": DEFAULT_ROLE, "nolog": False}
+        options={"remote_relative_path": None, "role": DEFAULT_ROLE, "nolog": False, "detailed_log": False}
     )
     parser.add_argument("--remote_relative_path", help="save under this path on the receiver")
     parser.add_argument("--role", choices=ROLES, help=f"default: {DEFAULT_ROLE}")
     parser.add_argument("--nolog", action="store_true", default=None, help="print nothing")
     parser.add_argument("--log", dest="nolog", action="store_false", help="print, even if --nolog is a saved default")
+    parser.add_argument(
+        "--detailed-log", action=argparse.BooleanOptionalAction,
+        help="show a progress line for each file of a folder, not one for the whole folder"
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -340,9 +386,10 @@ def run(args: argparse.Namespace) -> int:
             args.host,
             nolog=args.nolog,
             remote_relative_path=args.remote_relative_path or None,
-            role=args.role
+            role=args.role,
+            detailed_log=args.detailed_log
         )
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: for example a name that isn't valid text
         if not args.nolog: print(f"\nTransfer failed: {e}")
         return 1
     except KeyboardInterrupt:
@@ -354,6 +401,7 @@ def run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Send a file or folder. Sender app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
+    parser.add_argument("--version", action="version", version=f"Sender app version {APP_VERSION}, protocol version {PROTOCOL_VERSION}")
     add_arguments(parser)
     return run(defaults.parse_args(parser, argv))
 

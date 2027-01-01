@@ -142,6 +142,7 @@ def add_arguments(
     )
     parser.add_argument(
         "--set_defaults",
+        "--set-defaults",
         action="store_true",
         help=f"don't {command}, but save the arguments given here as defaults. They replace the ones saved "
              f"before, so with no arguments the defaults are cleared. Use \"{KEEP}\" to skip a positional one. "

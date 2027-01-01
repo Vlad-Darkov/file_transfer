@@ -1,6 +1,7 @@
 import argparse
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,19 @@ def installed_from(path: str) -> str | None:
 
     with zipfile.ZipFile(path) as archive:
         return archive.comment.decode(errors="replace") or None
+
+
+def version_of(path: str) -> str:
+    """The app version of a built fitr. Read from the file, as an update replaces it while the old one runs."""
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            source = archive.read("sender.py").decode()
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return "unknown"
+
+    match = re.search(r'^APP_VERSION = "([^"]*)"', source, re.MULTILINE)
+    return match[1] if match else "unknown"
 
 
 def update(path: str, address: str, timeout: float) -> bool:
@@ -93,7 +107,7 @@ def auto_update(argv: list[str], quiet: bool) -> int | None:
     except UPDATE_ERRORS:
         return None
 
-    if not quiet: print("fitr was updated.", flush=True)
+    if not quiet: print(f"fitr was updated to version {version_of(path)}.", flush=True)
 
     process = subprocess.Popen([sys.executable, path, *argv], env={**os.environ, NO_UPDATE: "1"})
 
@@ -142,7 +156,8 @@ def run(args: argparse.Namespace) -> int:
             address = _ask_address()
             continue
 
-        print("fitr was updated." if updated else "fitr is up to date.")
+        version = version_of(path)
+        print(f"fitr was updated to version {version}." if updated else f"fitr is up to date, version {version}.")
         return 0
 
     return 1

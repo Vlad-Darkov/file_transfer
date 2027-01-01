@@ -1,7 +1,7 @@
 
 # Receives the target file or folder from the sender
-APP_VERSION = "3.0.0"  # Version of this program
-PROTOCOL_VERSION = "3.0.0"  # Version of the transfer format, the same on both sides
+APP_VERSION = "4.0.0"  # Version of this program
+PROTOCOL_VERSION = "4.0.0"  # Version of the transfer format, the same on both sides
 HOST_DENIED = "DENIED"
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 PORT = 12345
@@ -11,6 +11,26 @@ PORT = 12345
 ROLES = ("server", "client")
 DEFAULT_ROLE = "client"
 HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
+
+# What the receiver replies when everything is saved, followed by the number of skipped items
+HOST_SAVED = "SAVED"
+
+# What to do with a name that this system can't store
+INVALID_NAMES = ("ask", "skip", "default")
+
+# What Windows can't use in a file or folder name, and what the suggested name has instead
+WINDOWS_REPLACEMENTS = {
+    "<": "-less-",
+    ">": "-greater-",
+    ":": "-colon-",
+    '"': "-quote-",
+    "|": "-pipe-",
+    "?": "-question-",
+    "*": "-asterisk-",
+    "\\": "-backslash-",
+    **{chr(i): "-control-" for i in range(32)}
+}
+WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{device}{n}" for device in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
 
 # Transfer format:
 # {10 bytes protocol version}
@@ -28,14 +48,20 @@ HOST_READY = "READY"  # Sent by a server receiver when it accepts the sender
 #   + {20 bytes file size} + {file data}
 # !
 # d = directory, f = file, ! = end of directory
+#
+# Reply of the receiver, once everything is saved:
+# {10 bytes HOST_SAVED}{10 bytes number of skipped items}
 
 import argparse
 import defaults
 import io
+import secrets
+import shutil
 import socket
 import sys
 import os
-from progress import show_progress
+import time
+from progress import end_progress, show_progress
 
 
 def format_bytes(bytes_size: int, precision: int = 3) -> str:
@@ -78,53 +104,210 @@ def recv_size(sock: socket.socket, length: int) -> int:
     return size
 
 
+def default_name(name: str) -> str:
+    """The name itself if this system can store it, otherwise a similar one that it can.
+
+    Windows doesn't always fail by itself: "a:b" writes into a hidden data stream of "a", and "NUL" discards the data.
+    """
+
+    if os.name != "nt" or name in ("", ".", ".."):
+        return name
+
+    new_name = "".join(WINDOWS_REPLACEMENTS.get(character, character) for character in name)
+
+    # Dots and spaces are only a problem at the end
+    stripped = new_name.rstrip(". ")
+    new_name = stripped + "".join("-dot-" if character == "." else "-space-" for character in new_name[len(stripped):])
+
+    stem = new_name.split(".")[0]
+
+    if stem.rstrip(" ").upper() in WINDOWS_RESERVED_NAMES:
+        new_name = f"{stem}_{new_name[len(stem):]}"
+
+    return new_name
+
+
+def choose_name(name: str, log: bool, invalid_names: str, folder: str = "", taken=lambda new_name: False) -> str | None:
+    """The name to save a file or folder from the sender under, or None to skip it.
+
+    That is its own name, if this system can store it. Otherwise invalid_names decides. "ask" uses
+    the suggested name if there is no terminal to ask in, or with --nolog.
+    folder is where it is saved, and taken() tells which names are already in use.
+    """
+
+    suggested = default_name(name)
+
+    if suggested == name:
+        return name
+
+    if invalid_names == "skip":
+        if log:
+            end_progress()
+            print(f"Skipped {folder + name!r}: Windows can't store that name")
+        return None
+
+    if invalid_names == "default" or not (log and sys.stdin is not None and sys.stdin.isatty()):
+        if log:
+            end_progress()
+            print(f"Warning: Windows can't store the name {folder + name!r}, saving it as {folder + suggested!r}")
+        return suggested
+
+    end_progress()
+    print(f"Windows can't store the name {folder + name!r}")
+
+    while True:
+        try:
+            new_name = input(f"New name (Enter for {suggested!r}, Ctrl+C to cancel): ").strip() or suggested
+        except EOFError:  # On Windows, Ctrl+C during input() can show up as this
+            time.sleep(0.1)  # Lets the Ctrl+C arrive here, not later
+            raise KeyboardInterrupt
+
+        if new_name in (".", "..") or "/" in new_name or default_name(new_name) != new_name:
+            print("Windows can't use that as a name.")
+        elif taken(new_name):
+            print("Another file of this transfer already has that name.")
+        else:
+            return new_name
+
+
+def choose_path(path: str, chosen: dict[str, str | None], log: bool, invalid_names: str) -> str | None:
+    """choose_name() for every part of a relative path with "/" between them. None to skip it.
+
+    chosen remembers the answers, so that a folder is asked about only once.
+    """
+
+    parts = path.split("/")
+    saved = []
+
+    for i, name in enumerate(parts):
+        key = "/".join(parts[:i + 1])
+
+        if key not in chosen:
+            chosen[key] = choose_name(name, log, invalid_names, "".join(f"{part}/" for part in saved))
+
+        if chosen[key] is None:
+            return None
+
+        saved.append(chosen[key])
+
+    return "/".join(saved)
+
+
+def discard(sock: socket.socket, size: int):
+    """Receive the data of a skipped file without saving it."""
+
+    while size > 0:
+        size -= len(recv_exact(sock, min(CHUNK_SIZE, size)))
+
+
 def receive_file(
     sock: socket.socket,
     path: str,
     size: int,
     log: bool,
+    name: str,
     progress: dict | None = None
 ):
-    """Receive a file directly to disk in chunks."""
+    """Receive a file to disk in chunks.
 
+    The data goes into a temporary file, which replaces path only when all of it has
+    arrived. A failed transfer therefore leaves an existing file as it was.
+    """
+
+    if os.path.islink(path):
+        path = os.path.realpath(path)  # Write to what the link points to, and keep the link
+
+    temp_path = os.path.join(os.path.dirname(path), f".fitr-{secrets.token_hex(8)}.part")
     received = 0
 
-    with open(path, "wb") as f:
-        while received < size:
-            chunk = recv_exact(sock, min(CHUNK_SIZE, size - received))
-            f.write(chunk)
-            received += len(chunk)
+    def show():
+        if not log:
+            return
 
-            if progress is not None:
-                progress["received"] += len(chunk)
+        amounts = f"{format_bytes(received)}/{format_bytes(size)}"
 
-                if log:
-                    done, total = progress["received"], progress["total"]
-                    show_progress("Receiving folder", done, total, f"({format_bytes(done)}/{format_bytes(total)})")
+        if progress is None:
+            show_progress("Receiving", received, size, f"({amounts})", name)
+            return
 
-            elif log:
-                show_progress("Receiving", received, size, f"({format_bytes(received)}/{format_bytes(size)})")
+        done = progress["received"]
+        total = progress["total"] if done <= progress["total"] else None  # The size estimate was too small
+        folder_amounts = f"{format_bytes(done)}/{'unknown' if total is None else format_bytes(total)}"
+
+        if progress["detailed"]:
+            show_progress("Receiving", received, size, f"({amounts}, folder {folder_amounts})", name)
+        else:
+            show_progress("Receiving folder", done, total, f"({folder_amounts})")
+
+    try:
+        with open(temp_path, "xb") as f:
+            while received < size:
+                chunk = recv_exact(sock, min(CHUNK_SIZE, size - received))
+                f.write(chunk)
+                received += len(chunk)
+
+                if progress is not None:
+                    progress["received"] += len(chunk)
+
+                show()
+
+        # Keep the permissions of the file being replaced, for example "executable".
+        if os.name != "nt" and os.path.isfile(path):
+            shutil.copymode(path, temp_path)
+
+        os.replace(temp_path, path)
+
+    finally:
+        if os.path.exists(temp_path):  # Still there only if something failed
+            os.remove(temp_path)
+
+    if size == 0:
+        show()
+
+    if progress is None or progress["detailed"]:
+        end_progress()  # Keep the finished line. One line for a whole folder is redrawn instead
 
     return received
 
 
+def file_id(path: str) -> tuple[int, int] | None:
+    """Which file on disk a path leads to, or None if there is none or it can't be told."""
+
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
 def receive_folder(
     sock: socket.socket,
-    destination: str,
+    destination: str | None,
     size: int,
-    log: bool
-):
-    """Receive a recursive folder structure with aggregate progress."""
+    log: bool,
+    invalid_names: str,
+    detailed_log: bool = False
+) -> tuple[dict, int]:
+    """Receive a recursive folder structure with aggregate progress.
 
-    destination = os.path.abspath(destination)
-    os.makedirs(destination, exist_ok=True)
+    Returns the progress and the number of skipped items. A destination of None skips everything.
+    """
+
+    if destination is not None:
+        destination = os.path.abspath(destination)
+        os.makedirs(destination, exist_ok=True)
 
     progress = {
         "received": 0,
-        "total": size
+        "total": size,
+        "detailed": detailed_log
     }
 
-    directories = []
+    directories = []  # None for a skipped one
+    written = set()  # file_id() of the files received so far
+    chosen = {}  # The names the folders are saved under, see choose_path()
+    skipped_files = 0
 
     if log: print(f"Receiving estimated {format_bytes(size)} bytes of folder data...")
 
@@ -149,12 +332,22 @@ def receive_folder(
                 if not relative_path:
                     raise ValueError("Unexpected empty nested directory path.")
 
-                directory_path = os.path.abspath(os.path.join(destination, relative_path))
+                saved_path = None
 
-                if os.path.commonpath([destination, directory_path]) != destination:
-                    raise ValueError(f"Directory path escapes destination: {relative_path}")
+                if directories[-1] is not None:  # Nothing inside a skipped folder is asked about
+                    saved_path = choose_path(relative_path, chosen, log, invalid_names)
 
-            os.makedirs(directory_path, exist_ok=True)
+                directory_path = None
+
+                if saved_path is not None:
+                    directory_path = os.path.abspath(os.path.join(destination, saved_path))
+
+                    if os.path.commonpath([destination, directory_path]) != destination:
+                        raise ValueError(f"Directory path escapes destination: {relative_path}")
+
+            if directory_path is not None:
+                os.makedirs(directory_path, exist_ok=True)
+
             directories.append(directory_path)
 
         elif marker == b"f":
@@ -168,13 +361,45 @@ def receive_folder(
 
             name = recv_exact(sock, name_length).decode()
 
-            if name in ("", ".", "..") or "/" in name or "\\" in name or "\x00" in name:
+            # A "\\" is a normal character on the sender if it is still here. Windows gets it replaced.
+            if name in ("", ".", "..") or "/" in name or "\x00" in name or ("\\" in name and os.name != "nt"):
                 raise ValueError(f"Invalid filename received: {name!r}")
 
             file_size = recv_size(sock, 20)
-            file_path = os.path.join(directories[-1], name)
+            saved_name = None
 
-            receive_file(sock, file_path, file_size, log, progress)
+            if directories[-1] is not None:
+                folder = os.path.relpath(directories[-1], destination).replace(os.sep, "/")
+                saved_name = choose_name(
+                    name,
+                    log,
+                    invalid_names,
+                    "" if folder == "." else f"{folder}/",
+                    taken=lambda new_name: file_id(os.path.join(directories[-1], new_name)) in written
+                )
+
+                if saved_name is None:
+                    skipped_files += 1
+
+            if saved_name is None:
+                discard(sock, file_size)
+                progress["total"] = max(progress["total"] - file_size, 0)
+                continue
+
+            file_path = os.path.join(directories[-1], saved_name)
+
+            shown_name = os.path.relpath(file_path, destination).replace(os.sep, "/")
+
+            # For example "A.txt" and "a.txt" on a system that ignores the case of names
+            if file_id(file_path) in written:
+                raise ValueError(f"Two files from the sender would be saved as the same file: {shown_name!r}")
+
+            receive_file(sock, file_path, file_size, log, shown_name, progress)
+
+            identity = file_id(file_path)
+
+            if identity is not None:
+                written.add(identity)
 
         elif marker == b"!":
             if not directories:
@@ -188,7 +413,8 @@ def receive_folder(
         else:
             raise ValueError(f"Unknown folder structure marker: {marker!r}")
         
-    return progress
+    end_progress()
+    return progress, skipped_files + list(chosen.values()).count(None)
 
 
 def accept(server_socket: socket.socket):
@@ -234,11 +460,16 @@ def recv(
     host: str,
     nolog: bool = False,
     forced_relative_path: str | None = None,
-    role: str = DEFAULT_ROLE
+    role: str = DEFAULT_ROLE,
+    invalid_names: str = "ask",
+    detailed_log: bool = False
 ) -> bool:
 
     if role not in ROLES:
         raise ValueError(f"Unknown connection role: {role!r}")
+
+    if invalid_names not in INVALID_NAMES:
+        raise ValueError(f"Unknown choice for invalid names: {invalid_names!r}")
 
     log = not nolog
 
@@ -275,41 +506,64 @@ def recv(
 
             sender_relative_path = recv_exact(client_socket, path_length).decode()
 
-            relative_path = forced_relative_path if forced_relative_path is not None else sender_relative_path
+            relative_path = sender_relative_path  # The sender puts "/" between the parts
+
+            if forced_relative_path is not None:
+                relative_path = forced_relative_path.replace(os.sep, "/")
 
             if os.path.isabs(relative_path):
                 raise ValueError(f"Absolute destination path not allowed: {relative_path}")
 
+            saved_path = choose_path(relative_path, {}, log, invalid_names)  # None to skip everything
             size = recv_size(client_socket, 20)
+            destination = None
 
-            if log: print(f"Receiving {tp} '{relative_path}'...")
+            if saved_path is not None:
+                relative_path = saved_path
 
-            destination = os.path.abspath(os.path.join(global_dir, relative_path))
-            global_dir_absolute = os.path.abspath(global_dir)
+                if log: print(f"Receiving {tp} '{relative_path}'...")
 
-            if os.path.commonpath([global_dir_absolute, destination]) != global_dir_absolute:
-                raise ValueError("Destination path escapes global directory.")
+                destination = os.path.abspath(os.path.join(global_dir, relative_path))
+                global_dir_absolute = os.path.abspath(global_dir)
+
+                if os.path.commonpath([global_dir_absolute, destination]) != global_dir_absolute:
+                    raise ValueError("Destination path escapes global directory.")
+
+            skipped = 0
 
             if tp == "file":
-                parent = os.path.dirname(destination)
-                os.makedirs(parent, exist_ok=True)
+                if destination is None:
+                    discard(client_socket, size)
+                    received = 0
 
-                if log: print(f"Receiving {format_bytes(size)} bytes of file data...")
+                else:
+                    os.makedirs(os.path.dirname(destination), exist_ok=True)
 
-                received = receive_file(client_socket, destination, size, log)
+                    if log: print(f"Receiving {format_bytes(size)} bytes of file data...")
 
-                progress = {
-                    "received": received,
-                    "total": size
-                }
+                    received = receive_file(client_socket, destination, size, log, relative_path)
 
             elif tp == "folder":
-                progress = receive_folder(client_socket, destination, size, log)
+                progress, skipped = receive_folder(client_socket, destination, size, log, invalid_names, detailed_log)
+                received = progress["received"]
 
             else:
                 raise ValueError(f"Unknown transfer type received: {tp!r}")
 
-            if log: print(f"\n{tp.capitalize()} '{relative_path}' with size {format_bytes(progress['received'])} received from {host}")
+            if destination is None:
+                skipped = 1
+
+            # Only now does the sender report success
+            try:
+                client_socket.sendall(HOST_SAVED.ljust(10).encode() + str(skipped).ljust(10).encode())
+            except OSError:
+                if log: print("The sender is gone and could not be told that the transfer is saved.")
+
+            if destination is not None:
+                if log: print(f"{tp.capitalize()} '{relative_path}' with size {format_bytes(received)} received from {host}")
+
+            if skipped:
+                if log: print(f"Items skipped: {skipped}, see above.")
 
             return True
 
@@ -328,12 +582,30 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "global_dir": "directory to save into",
             "host": "sender to connect to (client), or the only IP allowed to connect (server)"
         },
-        options={"forced_relative_path": None, "role": DEFAULT_ROLE, "nolog": False}
+        options={"forced_relative_path": None, "role": DEFAULT_ROLE, "nolog": False, "invalid_names": "ask", "detailed_log": False}
     )
     parser.add_argument("--forced_relative_path", help="save under this path, whatever the sender says")
     parser.add_argument("--role", choices=ROLES, help=f"default: {DEFAULT_ROLE}")
     parser.add_argument("--nolog", action="store_true", default=None, help="print nothing")
     parser.add_argument("--log", dest="nolog", action="store_false", help="print, even if --nolog is a saved default")
+    parser.add_argument(
+        "--detailed-log", action=argparse.BooleanOptionalAction,
+        help="show a progress line for each file of a folder, not one for the whole folder"
+    )
+
+    names = parser.add_mutually_exclusive_group()
+    names.add_argument(
+        "--invalid-names-skip", dest="invalid_names", action="store_const", const="skip",
+        help="don't save files and folders whose names this system can't store"
+    )
+    names.add_argument(
+        "--invalid-names-default", dest="invalid_names", action="store_const", const="default",
+        help="save them under the suggested names without asking"
+    )
+    names.add_argument(
+        "--invalid-names-ask", dest="invalid_names", action="store_const", const="ask",
+        help="ask for their names, which is what happens without these options, even if another is a saved default"
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -354,7 +626,9 @@ def run(args: argparse.Namespace) -> int:
             args.host,
             nolog=args.nolog,
             forced_relative_path=args.forced_relative_path or None,
-            role=args.role
+            role=args.role,
+            invalid_names=args.invalid_names,
+            detailed_log=args.detailed_log
         )
     except KeyboardInterrupt:
         if not args.nolog: print("\nCancelled.")
@@ -365,6 +639,7 @@ def run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Receive a file or folder. Receiver app version: {APP_VERSION}, protocol version: {PROTOCOL_VERSION}")
+    parser.add_argument("--version", action="version", version=f"Receiver app version {APP_VERSION}, protocol version {PROTOCOL_VERSION}")
     add_arguments(parser)
     return run(defaults.parse_args(parser, argv))
 
